@@ -85,6 +85,28 @@ interface WeatherData {
   feelsLike: number
 }
 
+const CACHE_DURATION = 5 * 60 * 1000 // 5 minutes
+const API_TIMEOUT = 8000 // 8 seconds
+const locationCache = new Map()
+const safetyDataCache = new Map()
+
+const fetchWithTimeout = async (url: string, options: RequestInit = {}, timeout = API_TIMEOUT) => {
+  const controller = new AbortController()
+  const timeoutId = setTimeout(() => controller.abort(), timeout)
+
+  try {
+    const response = await fetch(url, {
+      ...options,
+      signal: controller.signal,
+    })
+    clearTimeout(timeoutId)
+    return response
+  } catch (error) {
+    clearTimeout(timeoutId)
+    throw error
+  }
+}
+
 export default function SafetyMapPage() {
   const [locationInput, setLocationInput] = useState("")
   const [currentLocation, setCurrentLocation] = useState<LocationData | null>(null)
@@ -184,11 +206,11 @@ export default function SafetyMapPage() {
 
   const fetchWeatherData = async (location: string): Promise<WeatherData> => {
     try {
-  // ...existing code...
+      // Note: You need to add your API key from indianapi.in
       const API_KEY = process.env.NEXT_PUBLIC_WEATHER_API_KEY
 
       if (!API_KEY) {
-  throw new Error("Weather API not configured")
+        throw new Error("Weather API key not configured")
       }
 
       // Try global weather first
@@ -230,7 +252,7 @@ export default function SafetyMapPage() {
       console.error("Error fetching weather data:", error)
       return {
         temperature: 0,
-  condition: "Weather API not configured",
+        condition: "Weather API not configured",
         visibility: "Unknown",
         precipitation: 0,
         windSpeed: 0,
@@ -304,51 +326,243 @@ export default function SafetyMapPage() {
     setError("")
 
     try {
-      // Use a free geocoding service
-      const response = await fetch(
-        `https://api.bigdatacloud.net/data/geocode-forward-client?query=${encodeURIComponent(locationInput)}&localityLanguage=en`,
-      )
-
-      if (!response.ok) {
-        throw new Error("Failed to find location")
+      // Check cache first
+      const cacheKey = locationInput.toLowerCase().trim()
+      const cached = locationCache.get(cacheKey)
+      if (cached && Date.now() - cached.timestamp < CACHE_DURATION) {
+        setCurrentLocation(cached.data)
+        await fetchSafetyData(cached.data)
+        return
       }
 
-      const data = await response.json()
+      let location: LocationData | null = null
 
-      if (!data.results || data.results.length === 0) {
-        throw new Error("Location not found")
+      // Try coordinate parsing first (fastest)
+      const coordMatch = locationInput.match(/^(-?\d+\.?\d*),\s*(-?\d+\.?\d*)$/)
+      if (coordMatch) {
+        const lat = Number.parseFloat(coordMatch[1])
+        const lng = Number.parseFloat(coordMatch[2])
+
+        if (lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180) {
+          location = {
+            address: `${lat.toFixed(4)}, ${lng.toFixed(4)}`,
+            lat,
+            lng,
+            city: "Unknown",
+            state: "Unknown",
+          }
+        }
       }
 
-      const result = data.results[0]
-      const location: LocationData = {
-        address: locationInput,
-        lat: result.latitude,
-        lng: result.longitude,
-        city: result.city || result.locality || "Unknown",
-        state: result.principalSubdivision || "Unknown",
+      // If not coordinates, try both geocoding services in parallel
+      if (!location) {
+        const geocodingPromises = [
+          // Nominatim
+          fetchWithTimeout(
+            `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(locationInput)}&limit=1&addressdetails=1`,
+            {
+              headers: { "User-Agent": "AI-Street-Safety-Map/1.0" },
+            },
+            5000,
+          )
+            .then((response) => {
+              if (response.ok) return response.json()
+              throw new Error("Nominatim failed")
+            })
+            .catch(() => null),
+
+          // BigDataCloud
+          fetchWithTimeout(
+            `https://api.bigdatacloud.net/data/geocode-forward-client?query=${encodeURIComponent(locationInput)}&localityLanguage=en`,
+            {},
+            5000,
+          )
+            .then((response) => {
+              if (response.ok) return response.json()
+              throw new Error("BigDataCloud failed")
+            })
+            .catch(() => null),
+        ]
+
+        const [nominatimData, bigDataData] = await Promise.all(geocodingPromises)
+
+        // Use first successful result
+        if (nominatimData && nominatimData.length > 0) {
+          const result = nominatimData[0]
+          location = {
+            address: result.display_name || locationInput,
+            lat: Number.parseFloat(result.lat),
+            lng: Number.parseFloat(result.lon),
+            city: result.address?.city || result.address?.town || result.address?.village || "Unknown",
+            state: result.address?.state || result.address?.region || "Unknown",
+          }
+        } else if (bigDataData && bigDataData.results && bigDataData.results.length > 0) {
+          const result = bigDataData.results[0]
+          location = {
+            address: locationInput,
+            lat: result.latitude,
+            lng: result.longitude,
+            city: result.city || result.locality || "Unknown",
+            state: result.principalSubdivision || "Unknown",
+          }
+        }
       }
+
+      if (!location) {
+        throw new Error("Location not found. Try using a more specific address or coordinates (lat,lng format).")
+      }
+
+      // Cache the result
+      locationCache.set(cacheKey, {
+        data: location,
+        timestamp: Date.now(),
+      })
 
       setCurrentLocation(location)
       await fetchSafetyData(location)
     } catch (error) {
       console.error("Error searching location:", error)
-      setError("Unable to find the specified location. Please try a different address.")
+      setError(
+        error.message ||
+          "Unable to find the specified location. Please try a different address or use coordinates in lat,lng format.",
+      )
       setLoading(false)
     }
   }
 
   const fetchSafetyData = async (location: LocationData) => {
     try {
-      // Fetch all data in parallel
+      // Check cache first
+      const cacheKey = `${location.lat},${location.lng}`
+      const cached = safetyDataCache.get(cacheKey)
+      if (cached && Date.now() - cached.timestamp < CACHE_DURATION) {
+        setCrimeData(cached.crime)
+        setLightingData(cached.lighting)
+        setWeatherData(cached.weather)
+        setLoading(false)
+        return
+      }
+
+      const fetchCrimeDataFast = async () => {
+        try {
+          const response = await fetchWithTimeout(
+            `/api/crime?city=${encodeURIComponent(location.city)}&state=${encodeURIComponent(location.state)}`,
+            {},
+            5000,
+          )
+          return response.ok ? await response.json() : null
+        } catch {
+          return null
+        }
+      }
+
+      const fetchLightingDataFast = async () => {
+        try {
+          const response = await fetchWithTimeout(`/api/lighting?lat=${location.lat}&lng=${location.lng}`, {}, 5000)
+          return response.ok ? await response.json() : null
+        } catch {
+          return null
+        }
+      }
+
+      const fetchWeatherDataFast = async () => {
+        try {
+          const API_KEY = process.env.NEXT_PUBLIC_WEATHER_API_KEY
+          if (!API_KEY) throw new Error("No API key")
+
+          const response = await fetchWithTimeout(
+            `https://weather.indianapi.in/global/current?location=${encodeURIComponent(`${location.lat},${location.lng}`)}`,
+            { headers: { "x-api-key": API_KEY } },
+            5000,
+          )
+
+          if (response.ok) {
+            const data = await response.json()
+            let weatherScore = 100
+            if (data.condition?.toLowerCase().includes("rain")) weatherScore -= 30
+            if (data.condition?.toLowerCase().includes("storm")) weatherScore -= 50
+            if (data.wind_speed > 15) weatherScore -= 20
+            if (data.visibility && data.visibility < 5) weatherScore -= 25
+            weatherScore = Math.max(0, weatherScore)
+
+            return {
+              temperature: data.temperature || 0,
+              condition: data.condition || "Unknown",
+              visibility: data.visibility ? `${data.visibility} km` : "Unknown",
+              precipitation: 0,
+              windSpeed: data.wind_speed || 0,
+              weatherScore,
+              humidity: data.humidity || 0,
+              feelsLike: data.feels_like || data.temperature || 0,
+            }
+          }
+          return null
+        } catch {
+          return null
+        }
+      }
+
       const [crimeResult, lightingResult, weatherResult] = await Promise.all([
-        fetchCrimeData(location.city, location.state),
-        fetchLightingData(location.lat, location.lng),
-        fetchWeatherData(`${location.lat},${location.lng}`),
+        fetchCrimeDataFast(),
+        fetchLightingDataFast(),
+        fetchWeatherDataFast(),
       ])
 
-      setCrimeData(crimeResult)
-      setLightingData(lightingResult)
-      setWeatherData(weatherResult)
+      const finalCrimeData = crimeResult || {
+        location: { city: location.city, state: location.state },
+        year: 2016,
+        crimeData: {
+          totalCrimes: 0,
+          crimeRate: 0,
+          safetyScore: 5,
+          riskLevel: "Medium" as const,
+          crimeTypes: {
+            theft: 0,
+            assault: 0,
+            robbery: 0,
+            burglary: 0,
+            kidnapping: 0,
+            cyberCrime: 0,
+            domesticViolence: 0,
+            drugOffenses: 0,
+          },
+          mostCommonCrime: { type: "Unknown", count: 0 },
+        },
+        recommendations: [],
+        dataSource: "Data temporarily unavailable",
+        error: "Network timeout",
+      }
+
+      const finalLightingData = lightingResult || {
+        lightingScore: 50,
+        streetLights: 0,
+        darkZones: 5,
+        visibility: "fair" as const,
+        lastUpdated: new Date().toISOString(),
+      }
+
+      const finalWeatherData = weatherResult || {
+        temperature: 0,
+        condition: "Weather data unavailable",
+        visibility: "Unknown",
+        precipitation: 0,
+        windSpeed: 0,
+        weatherScore: 50,
+        humidity: 0,
+        feelsLike: 0,
+      }
+
+      // Cache the results
+      safetyDataCache.set(cacheKey, {
+        crime: finalCrimeData,
+        lighting: finalLightingData,
+        weather: finalWeatherData,
+        timestamp: Date.now(),
+      })
+
+      setCrimeData(finalCrimeData)
+      setLightingData(finalLightingData)
+      setWeatherData(finalWeatherData)
     } catch (error) {
       console.error("Error fetching safety data:", error)
       setError("Failed to fetch safety data. Please try again.")
@@ -406,8 +620,6 @@ export default function SafetyMapPage() {
       </header>
 
       <div className="container mx-auto px-4 py-6 max-w-6xl">
-  {/* ...existing code... */}
-
         {/* Location Input */}
         <Card className="mb-6">
           <CardHeader>
@@ -552,7 +764,7 @@ export default function SafetyMapPage() {
                     <Badge variant="outline" className="text-xs">
                       {weatherData.condition.toUpperCase()}
                     </Badge>
-                    {/* ...existing code... */}
+                    <p className="text-xs text-slate-500 mt-2">Indian Weather API</p>
                   </CardContent>
                 </Card>
               </div>
@@ -576,7 +788,8 @@ export default function SafetyMapPage() {
                       </span>
                     </div>
                     <div className="text-sm text-slate-600">
-                      {/* ...existing code... */}
+                      Based on Indian Crime Dataset (2016), real-time lighting data from OpenStreetMap, and weather
+                      conditions.
                     </div>
                     <Button
                       className="w-full bg-blue-600 hover:bg-blue-700"
@@ -758,7 +971,7 @@ export default function SafetyMapPage() {
                         </span>
                       </div>
                     </div>
-                    {/* ...existing code... */}
+                    <div className="text-xs text-slate-500">Data source: Indian Weather API (indianapi.in)</div>
                   </div>
                 </CardContent>
               </Card>
